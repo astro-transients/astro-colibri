@@ -432,6 +432,35 @@ Heavy fields are left out unless you ask for them; otherwise `gw_contours` and
 event = client.get_event("S230518h", optional_parameters=["gw_contours"])
 ```
 
+### Follow-up candidates
+
+Astro-COLIBRI reads an event's follow-up reports (GCN Circulars and the reports
+observatories file) and keeps one record per candidate counterpart they name:
+status, position, classification, redshift, lightcurve points and a timeline of
+the reports with quotes. A status follows what the report authors conclude,
+except for three rules of Astro-COLIBRI, which `status_rule` names:
+
+- `"sn_classification"`: for a gravitational-wave event, a candidate classified
+  as a supernova is `disfavoured`;
+- `"discovered_before_event"`: for a gravitational-wave event, a candidate whose
+  TNS discovery date is more than one hour before the event is `disfavoured`;
+- `"outside_localisation"`: for any event, a candidate that lies clearly outside
+  the latest localisation is `ruled_out`, unless a report confirms it as the
+  counterpart.
+
+A status set by a rule has an empty `status_report_id`; a status that follows a
+report names it there and has an empty `status_rule`. Needs your user ID, and
+each call counts against your daily quota:
+
+```python
+registry = client.get_followup_candidates(name="S250206dm")
+for found in registry["candidates"]:
+    print(found["name"], found["status"], len(found["points"]))
+
+one = client.get_followup_candidates(name="S250206dm", candidate="AT 2025bbo")
+campaigns = client.get_followup_candidates(candidate="AT 2025bbo")["campaigns"]
+```
+
 ### Searches
 
 `latest_transients()` searches a time window; `cone_search()` also restricts
@@ -518,6 +547,11 @@ results = client.latest_transients(start=start, end=end, use_saved_filters=True)
 dictionary, and an [`EventFilter`](#filtering-the-stream) applies any of them
 to the broker stream.
 
+A detailed filter can make a request body of tens of KB. The client sends any
+search body of 4 KB or more gzip-compressed (`Content-Encoding: gzip`), which
+keeps it to a few KB on slow or unreliable connections. Nothing changes in how
+you call the methods or in what they return.
+
 ### Submitting observation reports
 
 Members of an observatory registered in Astro-COLIBRI can submit observation
@@ -553,12 +587,57 @@ print(result["report_id"], result["status"])
 
 The event must already exist in Astro-COLIBRI; its stored event time and
 Galactic extinction are used for the time since trigger and the corrected
-photometry. The report appears on the event in the app and your observatory's
+photometry. A report about one of the event's candidate counterparts names it
+with `candidate=` (an id, name or alias that `get_followup_candidates()` gives
+for the event); its measurements then appear in that candidate's lightcurve.
+
+A report can also submit candidate counterparts of its own with `candidates=`:
+sources you propose as possible counterparts of the event, or candidates of its
+campaign you have something to say about. Each needs only a name or a position;
+how likely you consider it the counterpart (`status`: `candidate`, `promising`,
+`disfavoured`, `ruled_out`, `counterpart`), a `comment`, a `classification`, a
+`redshift` and the rest are optional. A name without a position is enough only
+for a source Astro-COLIBRI knows (a candidate of the campaign, a TNS object or
+one of its events): for any other, give the coordinates. `kind` (what the
+candidate was detected in) defaults to your observatory's band; give it when
+your observatory has no single one. They join the event's follow-up campaign at
+once, attributed to your observatory:
+
+```python
+with Client() as client:
+    result = client.submit_observation_report(
+        "MYOBS",
+        source_name="S250206dm",
+        candidates=[
+            {"name": "AT 2026abc", "ra": 34.302, "dec": 53.360,
+             "status": "promising", "comment": "Fades by 1 mag per day."},
+            {"candidate": "AT 2025bbo", "status": "ruled_out",
+             "reason": "artefact"},              # one the campaign lists
+        ],
+        observations=[
+            {"observation_type": "detection", "filter": "r",
+             "magnitude": 20.4, "time_utc_mid": "2025-02-08T03:10:00Z"},
+        ],
+    )
+for listed in result["candidates"]:
+    print(listed["name"], listed["status"], "new" if listed["new"] else "listed")
+```
+
+With one candidate, the report's observations are about it; with several, each
+names its rows by index in `observations` (`"observations": [0]`), and rows no
+candidate names stay with the event. Without a `name`, the candidate is named
+after your observatory and the report. See
+[`examples/report_candidate.py`](examples/report_candidate.py).
+
+The report appears on the event in the app and your observatory's
 members are notified. Submitting the same content again stores nothing new
 (`status` is `"unchanged"`), so a failed submission can safely be repeated.
-The accepted observation fields are listed in the
-[API documentation](https://astro-colibri.science/apidoc) under
-`/observation_report`. Submissions do not count against the search quota.
+The accepted observation and candidate fields are listed in the
+[API documentation](https://astro-colibri.science/apidoc#endpoint-observation_report) under
+`/observation_report`. Nothing of a report is left out without a word: a field
+the API does not know, a time it cannot read or two times of one observation
+that disagree are refused, the call raises, and nothing is stored. Submissions
+do not count against the search quota.
 
 ### Your quota
 
@@ -571,6 +650,16 @@ and a window that moves between calls, such as one ending at `datetime.now()`.
 
 The SDK never retries a request on its own. When the quota runs out you get
 `AstrocolibriRateLimitError`, whose `reset_time` says when it renews.
+
+To react to new alerts, listen to the broker
+([Quick start: real-time alerts](#quick-start-real-time-alerts)) rather than
+calling `latest_transients()` on a timer. Alerts arrive within seconds, the
+stream does not count against the quota, and
+`EventFilter.from_saved_filters()` applies your app filters to it for a single
+request ([Filtering the stream](#filtering-the-stream)). A loop that searches
+every 10 minutes needs 144 requests a day and runs out of quota. Keep
+`latest_transients()` for looking back over a window, such as a gap longer
+than the 24 hours the broker keeps alerts.
 
 ### Scientific formats
 
@@ -678,10 +767,11 @@ Client(
 | `get_event_voevent(identifier, *, optional_parameters=())` | VOEvent XML `str` | free |
 | `resolve_source(name)` | `list` of localization summaries, best first | free |
 | `get_source_summary(name)` | summary `dict`, or `None` | free |
+| `get_followup_candidates(trigger_id=None, name=None, candidate=None)` | the event's candidate counterparts, or the campaigns naming `candidate`, as a `dict` | counts |
 | `latest_transients(*, start, end, event_filter=None, use_saved_filters=False, optional_parameters=(), include_watchlist=False, return_format="json")` | results `dict`, or `str` for `"votable"` and `"url"` | counts |
 | `cone_search(*, ra, dec, radius, start, end, contour_trigger_id=None, contour_margin=None, event_filter=None, use_saved_filters=False, optional_parameters=(), include_watchlist=False, return_format="json")` | results `dict`, or `str` for `"votable"` and `"url"` | counts |
 | `get_saved_filters()` | the filters saved in the app, as a filter `dict` | counts |
-| `submit_observation_report(observatory, *, trigger_id=None, source_name=None, observations=None, redshift=None, comments=None, observation_category="general_report", contact_name=None, contact_email=None, update_figure=False)` | the API's answer, with `report_id` and `status` | free, needs the API token |
+| `submit_observation_report(observatory, *, trigger_id=None, source_name=None, observations=None, redshift=None, comments=None, observation_category="general_report", contact_name=None, contact_email=None, update_figure=False, candidate=None, candidates=None)` | the API's answer, with `report_id` and `status` | free, needs the API token |
 | `close()` | | |
 
 Every method also accepts `timeout=`. `Client` is a context manager. Like the

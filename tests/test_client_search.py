@@ -13,6 +13,8 @@ Run:
 
 from __future__ import annotations
 
+import gzip
+import json
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -23,7 +25,7 @@ from astrocolibri.exceptions import (
     AstrocolibriConfigError,
 )
 
-from .helpers import FAKE_UID, sent
+from .helpers import FAKE_UID, make_response, sent
 
 START = "2026-09-01T00:00:00Z"
 END = "2026-09-02T00:00:00Z"
@@ -381,3 +383,62 @@ class TestConeSearchResponse:
     def test_votable(self, client, respond):
         respond(200, text=XML, content_type="application/xml")
         assert client.cone_search(**crab(return_format="votable")) == XML
+
+
+class TestCompressedSearchBody:
+    """Large search bodies go out gzip-compressed (Content-Encoding: gzip)."""
+
+    # A filter as detailed as the app's: far above the 4 KB threshold.
+    BIG_FILTER = {
+        "type": "OrSpecification",
+        "specifications": [
+            {"type": "FieldSpecification", "field": "type", "value": f"T{i}"}
+            for i in range(200)
+        ],
+    }
+
+    def test_small_body_is_sent_as_plain_json(self, client, session, respond):
+        respond(200, RESULTS)
+        client.cone_search(**crab(event_filter=SOME_FILTER))
+        kwargs = sent(session)[2]
+        assert kwargs["json"]["filter"] == SOME_FILTER
+        assert "data" not in kwargs
+        assert "Content-Encoding" not in kwargs["headers"]
+
+    @pytest.mark.parametrize("search", ["cone_search", "latest_transients"])
+    def test_large_body_is_gzipped(self, client, session, respond, search):
+        respond(200, RESULTS)
+        arguments = crab() if search == "cone_search" else {"start": START, "end": END}
+        getattr(client, search)(event_filter=self.BIG_FILTER, **arguments)
+        kwargs = sent(session)[2]
+        assert session.request.call_count == 1
+        assert "json" not in kwargs
+        assert kwargs["headers"]["Content-Encoding"] == "gzip"
+        assert kwargs["headers"]["Content-Type"] == "application/json"
+        payload = json.loads(gzip.decompress(kwargs["data"]))
+        assert payload["filter"] == self.BIG_FILTER
+        assert payload["uid"] == FAKE_UID
+
+    def test_older_api_gets_the_plain_body_again(self, client, session):
+        refused = make_response(
+            400,
+            {
+                "message": "The browser (or proxy) sent a request that this "
+                "server could not understand."
+            },
+        )
+        session.request.side_effect = [refused, make_response(200, RESULTS)]
+        result = client.cone_search(**crab(event_filter=self.BIG_FILTER))
+        assert result["voevents"][0]["trigger_id"] == "T1"
+        assert session.request.call_count == 2
+        retry = sent(session)[2]
+        assert retry["json"]["filter"] == self.BIG_FILTER
+        assert "Content-Encoding" not in retry["headers"]
+
+    def test_other_errors_are_not_retried(self, client, session):
+        session.request.side_effect = [
+            make_response(429, {"message": "Daily quota exceeded", "status_code": 429})
+        ]
+        with pytest.raises(AstrocolibriAPIError):
+            client.cone_search(**crab(event_filter=self.BIG_FILTER))
+        assert session.request.call_count == 1

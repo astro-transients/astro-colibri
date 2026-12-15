@@ -180,6 +180,16 @@ FULL_EVENT: Dict[str, Any] = {
     "last_modified": "2025-02-20T10:05:40",
     "archive": {"TNS2025mq_6": "2025-02-19T09:00:00"},
     "image_urls": {"finder": "https://example.org/finder.png"},
+    "followup_candidates": {
+        "total": 3,
+        "live": 2,
+        "open": 1,
+        "promising": 1,
+        "counterpart": 0,
+        "set_aside": 1,
+        "counterpart_names": [],
+        "last_change": "2025-02-20T10:00:00Z",
+    },
 }
 
 GW_EVENT = {

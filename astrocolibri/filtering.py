@@ -54,7 +54,7 @@ class EventFilter:
     - :meth:`from_file`: a filter file, such as the
       ``Astro-COLIBRI_filters.json`` the app exports;
     - ``EventFilter(spec)``: a filter dictionary, in the format the API
-      documents at https://astro-colibri.science/apidoc.
+      documents at https://astro-colibri.science/apidoc#endpoint-latest_transients.
 
     Then test events with :meth:`matches`, or keep the matching ones from
     any stream with :meth:`filter`. ``Consumer.consume(event_filter=...)``

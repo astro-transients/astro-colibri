@@ -161,7 +161,7 @@ class TestSubmit:
             ({"observations": ["r=18.2"]}, r"observations\[0\] must be a dictionary"),
             (
                 {"observations": [], "comments": " "},
-                "observations, a redshift or comments",
+                "observations, a redshift, comments or candidates",
             ),
             ({"redshift": -0.1}, "non-negative number"),
             ({"redshift": True}, "non-negative number"),
@@ -233,3 +233,143 @@ class TestSubmit:
 
         with pytest.raises(AstrocolibriAPIError, match="does not understand"):
             submit(token_client)
+
+
+class TestCandidate:
+    def test_the_candidate_is_sent(self, token_client, session, respond):
+        respond(
+            body={**CREATED, "candidate": "2025bbo", "candidate_name": "AT 2025bbo"}
+        )
+
+        result = submit(token_client, candidate=" AT 2025bbo ")
+
+        assert sent(session)[2]["json"]["candidate"] == "AT 2025bbo"
+        assert result["candidate"] == "2025bbo"
+
+    def test_no_candidate_by_default(self, token_client, session, respond):
+        respond(body=CREATED)
+
+        submit(token_client)
+
+        assert "candidate" not in sent(session)[2]["json"]
+
+    @pytest.mark.parametrize("value", ["", "  ", 12])
+    def test_an_empty_candidate_sends_nothing(self, token_client, session, value):
+        with pytest.raises(AstrocolibriConfigError, match="candidate"):
+            submit(token_client, candidate=value)
+        session.request.assert_not_called()
+
+    def test_an_unknown_candidate_is_reported(self, token_client, respond):
+        respond(
+            400,
+            {
+                "message": "No such candidate in this follow-up campaign.",
+                "status_code": "400",
+            },
+        )
+
+        with pytest.raises(AstrocolibriAPIError, match="No such candidate") as excinfo:
+            submit(token_client, candidate="AT 2099zz")
+        assert excinfo.value.status_code == 400
+
+
+NEW_CANDIDATE = {
+    "name": "AT 2026abc",
+    "ra": 34.302,
+    "dec": 53.36,
+    "status": "promising",
+}
+
+
+class TestCandidates:
+    """Candidate counterparts submitted with a report."""
+
+    LISTED = [
+        {"id": "2026abc", "name": "AT 2026abc", "status": "promising", "new": True}
+    ]
+
+    def test_the_candidates_are_sent_as_given(self, token_client, session, respond):
+        respond(body={**CREATED, "candidates": self.LISTED})
+        given = [NEW_CANDIDATE, {"candidate": "AT 2025bbo", "observations": [0]}]
+
+        result = submit(token_client, candidates=given)
+
+        assert sent(session)[2]["json"]["candidates"] == given
+        assert result["candidates"] == self.LISTED
+        # The caller's dictionaries are copied, not kept.
+        assert sent(session)[2]["json"]["candidates"][0] is not NEW_CANDIDATE
+
+    def test_no_candidates_by_default(self, token_client, session, respond):
+        respond(body=CREATED)
+
+        submit(token_client)
+        submit(token_client, candidates=[])
+
+        assert all(
+            "candidates" not in call.kwargs["json"]
+            for call in session.request.call_args_list
+        )
+
+    def test_an_empty_list_leaves_candidate_as_given(
+        self, token_client, session, respond
+    ):
+        """candidates=[] submits none: it is no second way of naming one."""
+        respond(body=CREATED)
+
+        submit(token_client, candidate="AT 2025bbo", candidates=[])
+
+        body = sent(session)[2]["json"]
+        assert body["candidate"] == "AT 2025bbo" and "candidates" not in body
+
+    def test_candidates_alone_are_a_report(self, token_client, session, respond):
+        respond(body={**CREATED, "candidates": self.LISTED})
+
+        submit(token_client, observations=None, candidates=[{"position": "34.3, 53.4"}])
+
+        body = sent(session)[2]["json"]
+        assert "observations" not in body
+        assert body["candidates"] == [{"position": "34.3, 53.4"}]
+
+    def test_a_report_with_nothing_in_it_sends_nothing(self, token_client, session):
+        with pytest.raises(AstrocolibriConfigError, match="or candidates"):
+            submit(token_client, observations=None, candidates=[])
+        session.request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "value, complaint",
+        [
+            ("AT 2026abc", "list of dictionaries"),
+            ({"name": "AT 2026abc"}, "list of dictionaries"),
+            (7, "list of dictionaries"),
+            (["AT 2026abc"], r"candidates\[0\] must be a dictionary"),
+            ([NEW_CANDIDATE, {"status": "promising"}], r"candidates\[1\] needs"),
+            ([{"ra": 34.3}], r"candidates\[0\] needs"),
+            ([{"name": f"N{i}"} for i in range(21)], "at most 20"),
+        ],
+    )
+    def test_a_malformed_list_sends_nothing(
+        self, token_client, session, value, complaint
+    ):
+        with pytest.raises(AstrocolibriConfigError, match=complaint):
+            submit(token_client, candidates=value)
+        session.request.assert_not_called()
+
+    def test_candidate_and_candidates_do_not_go_together(self, token_client, session):
+        with pytest.raises(AstrocolibriConfigError, match="either candidate"):
+            submit(token_client, candidate="AT 2025bbo", candidates=[NEW_CANDIDATE])
+        session.request.assert_not_called()
+
+    def test_what_the_api_refuses_is_reported(self, token_client, respond):
+        respond(
+            400,
+            {
+                "message": "candidates[0]: kind must be one of optical, nir",
+                "status_code": "400",
+            },
+        )
+
+        with pytest.raises(
+            AstrocolibriAPIError, match=r"candidates\[0\]: kind"
+        ) as excinfo:
+            submit(token_client, candidates=[{**NEW_CANDIDATE, "kind": "infrared"}])
+        assert excinfo.value.status_code == 400

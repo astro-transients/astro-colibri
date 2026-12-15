@@ -16,6 +16,8 @@ is always your decision.
 
 from __future__ import annotations
 
+import gzip
+import json
 import math
 import numbers
 import os
@@ -512,6 +514,118 @@ class Client:
             return None
         return payload
 
+    # ── Follow-up candidates ─────────────────────────────────────────────────
+
+    def get_followup_candidates(
+        self,
+        trigger_id: Optional[str] = None,
+        name: Optional[str] = None,
+        candidate: Optional[str] = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        The candidate counterparts named in an event's follow-up reports.
+
+        Astro-COLIBRI reads the follow-up reports of an event (GCN Circulars
+        and the reports observatories file) and keeps one record per
+        candidate counterpart they name: its status, position,
+        classification, redshift, lightcurve points and a timeline of the
+        reports with quotes.
+
+        A status follows what the report authors conclude, except for three
+        rules of Astro-COLIBRI, which ``status_rule`` names:
+
+        - ``"sn_classification"``: for a gravitational-wave event, a
+          candidate classified as a supernova is ``disfavoured``;
+        - ``"discovered_before_event"``: for a gravitational-wave event, a
+          candidate whose TNS discovery date is more than one hour before
+          the event is ``disfavoured``;
+        - ``"outside_localisation"``: for any event, a candidate that lies
+          clearly outside the latest localisation is ``ruled_out``, unless a
+          report confirms it as the counterpart.
+
+        A status set by a rule has an empty ``status_report_id``; a status
+        that follows a report names it there and has an empty
+        ``status_rule``.
+
+        For a gravitational-wave event the answer can also carry the ranking
+        of TROVE (https://trove.as.arizona.edu; Franz, Vieira et al. 2026,
+        arXiv:2612.06408): ``trove`` on a candidate is its rank among the
+        transients TROVE scores for the event, ``trove`` on the answer says
+        when the ranks were fetched, and candidates with ``source: "trove"``
+        are TROVE's best-ranked transients that no report names (no status
+        of the reports). Scores compare only within one event. If you use
+        the ranks, cite TROVE as asked on
+        https://trove.as.arizona.edu/docs/citations.html.
+
+        Give the event by ``trigger_id`` and/or ``name`` for its campaign;
+        add ``candidate`` (an id, name or alias) to keep only that candidate.
+        ``candidate`` alone lists the campaigns that name that transient.
+
+        Needs your user ID: each call counts against your daily API quota.
+
+        Args:
+            trigger_id:
+                Trigger ID of the event.
+            name:
+                Name of the event, for example ``"S250206dm"``.
+            candidate:
+                A candidate's id, name or alias, for example ``"AT 2025bbo"``.
+            timeout:
+                Seconds before the request is abandoned. Defaults to the
+                client's timeout.
+
+        Returns:
+            The API's answer as a ``dict``. For an event: ``candidates``
+            (each with ``id``, ``name``, ``aliases``, ``status``,
+            ``points``, ``timeline``, ``history`` and more), ``changes``,
+            ``summary``, ``unattributed``, ``extraction``, ``parent`` and
+            ``reference``. For ``candidate`` alone: ``candidate`` and
+            ``campaigns``, a list of ``{"parent": ..., "candidate": ...}``.
+
+        Raises:
+            AstrocolibriConfigError: If no argument is given, or one is
+                empty. Nothing is sent then.
+            AstrocolibriNotFoundError: If the event has no follow-up reports,
+                or the campaign has no such candidate.
+            AstrocolibriAPIError: If the API fails to process the request.
+            AstrocolibriTransportError: If the API cannot be reached.
+
+        Example::
+
+            registry = client.get_followup_candidates(name="S250206dm")
+            for found in registry["candidates"]:
+                print(found["name"], found["status"], len(found["points"]))
+
+            campaigns = client.get_followup_candidates(candidate="AT 2025bbo")
+            for entry in campaigns["campaigns"]:
+                print(entry["parent"]["source_name"], entry["candidate"]["status"])
+        """
+        params: Dict[str, str] = {}
+        for key, value in (
+            ("trigger_id", trigger_id),
+            ("name", name),
+            ("candidate", candidate),
+        ):
+            if value is not None:
+                params[key] = _required_text(value, key)
+        if not params:
+            raise AstrocolibriConfigError(
+                "Name the event (trigger_id, name) or the candidate."
+            )
+        params["uid"] = self._require_uid("get_followup_candidates()")
+        payload = self._request_json(
+            "GET",
+            "/followup_candidates",
+            params=params,
+            timeout=timeout,
+        )
+        expected = "campaigns" if set(params) == {"candidate", "uid"} else "candidates"
+        if not isinstance(payload, dict) or not isinstance(payload.get(expected), list):
+            raise self._malformed("/followup_candidates", payload)
+        return payload
+
     # ── Searches ─────────────────────────────────────────────────────────────
 
     def latest_transients(
@@ -535,7 +649,8 @@ class Client:
 
         By default every event your account may access is returned. Narrow
         the search with ``event_filter``, an API filter dictionary as
-        documented at https://astro-colibri.science/apidoc, or apply the
+        documented at https://astro-colibri.science/apidoc#endpoint-latest_transients,
+        or apply the
         filters saved in your Astro-COLIBRI app with
         ``use_saved_filters=True``.
 
@@ -801,6 +916,8 @@ class Client:
         contact_name: Optional[str] = None,
         contact_email: Optional[str] = None,
         update_figure: bool = False,
+        candidate: Optional[str] = None,
+        candidates: Optional[Sequence[Dict[str, Any]]] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
@@ -834,7 +951,7 @@ class Client:
                      "time_utc_mid": "2025-10-20T21:14:05Z"}
 
                 The accepted fields are listed at
-                https://astro-colibri.science/apidoc (``/observation_report``);
+                https://astro-colibri.science/apidoc#endpoint-observation_report;
                 the API rejects any other field.
             redshift:
                 Measured redshift.
@@ -848,6 +965,40 @@ class Client:
             update_figure:
                 Redraw the event's optical afterglow figure with the new data
                 (GRBs and other bursts with optical photometry only).
+            candidate:
+                The candidate counterpart the report is about, by the id,
+                name or alias :meth:`get_followup_candidates` gives for the
+                event. The report and its observations are then filed under
+                that candidate and appear in its lightcurve. The event's
+                follow-up campaign must already list the candidate. Not
+                together with ``candidates``.
+            candidates:
+                Candidate counterparts the report submits, at most 20: one
+                dictionary per source you propose as a possible counterpart
+                of the event, or per candidate of its campaign you have
+                something to say about. Each needs ``candidate`` (the id,
+                name or alias of one the campaign lists), ``name`` or a
+                position (``ra`` and ``dec`` in degrees, or ``position`` as
+                text). A ``name`` without a position is enough only for a
+                source Astro-COLIBRI knows (a TNS object or one of its
+                events); for any other, add the coordinates. Everything
+                else is optional: ``aliases``,
+                ``position_error`` (arcseconds, or text with a unit),
+                ``kind`` (``optical``, ``nir``, ``uv``, ``xray``, ``radio``,
+                ``gamma``, ``neutrino``, ``frb``, ``gw``, ``other``; default:
+                your observatory's band, and required for a new candidate
+                when your observatory has no single one), ``status``
+                (``candidate``,
+                ``promising``, ``disfavoured``, ``ruled_out``,
+                ``counterpart``), ``reason`` (with the two negative
+                statuses), ``classification``, ``redshift``,
+                ``redshift_source``, ``host``, ``comment`` and
+                ``observations`` (the indices of the rows of
+                ``observations`` that are about the candidate; with a single
+                candidate and no list, all rows are). The candidates join the
+                event's follow-up campaign at once, attributed to your
+                observatory. A report may consist of candidates alone. The
+                API documentation lists the fields in full.
             timeout:
                 Seconds before the request is abandoned. Defaults to the
                 client's timeout.
@@ -856,7 +1007,12 @@ class Client:
             The API's answer: ``report_id``, ``trigger_id``, ``source_name``,
             ``status`` (``"created"``, ``"updated"`` or ``"unchanged"``) and
             ``observations``, plus ``img_url`` or ``plot_message`` when
-            ``update_figure`` was set.
+            ``update_figure`` was set, ``candidate`` and
+            ``candidate_name`` when ``candidate`` was given, and
+            ``candidates`` when candidates were submitted: one dictionary per
+            candidate as the campaign now lists it, with ``id``, ``name``,
+            ``status`` and ``new`` (true for one the campaign did not list
+            before).
 
         Raises:
             AstrocolibriConfigError: If an argument is invalid. Nothing is
@@ -866,7 +1022,8 @@ class Client:
             AstrocolibriNotFoundError: If the observatory or the event is
                 unknown.
             AstrocolibriAPIError: If the API rejects the report (the message
-                names the offending field) or fails otherwise.
+                names the offending field, or says the campaign has no such
+                candidate) or fails otherwise.
             AstrocolibriTransportError: If the API cannot be reached.
 
         Example::
@@ -885,6 +1042,20 @@ class Client:
                 comments="Optical counterpart detected.",
             )
             print(result["report_id"], result["status"])
+
+            # A source you propose as a counterpart: a name or a position is
+            # enough.
+            result = client.submit_observation_report(
+                "MYOBS",
+                source_name="S250206dm",
+                candidates=[{
+                    "name": "AT 2026abc",
+                    "ra": 34.302,
+                    "dec": 53.360,
+                    "status": "promising",
+                }],
+            )
+            print(result["candidates"])
         """
         token = self._require_token("submit_observation_report()")
         body: Dict[str, Any] = {
@@ -920,13 +1091,24 @@ class Client:
                     f"comments must be a string, got {type(comments).__name__}."
                 )
             body["comments"] = comments
+        if candidates is not None:
+            submitted = _candidates(candidates)
+            # An empty list submits none: candidate= then stands as given.
+            if submitted and candidate is not None:
+                raise AstrocolibriConfigError(
+                    "Pass either candidate (one the campaign lists) or candidates, "
+                    "not both."
+                )
+            if submitted:
+                body["candidates"] = submitted
         if (
             not body.get("observations")
             and "redshift" not in body
             and not (comments or "").strip()
+            and not body.get("candidates")
         ):
             raise AstrocolibriConfigError(
-                "A report needs observations, a redshift or comments."
+                "A report needs observations, a redshift, comments or candidates."
             )
         contact = {
             key: _required_text(value, f"contact_{key}")
@@ -935,6 +1117,8 @@ class Client:
         }
         if contact:
             body["contact"] = contact
+        if candidate is not None:
+            body["candidate"] = _required_text(candidate, "candidate")
 
         payload = self._request_json(
             "POST",
@@ -1077,9 +1261,13 @@ class Client:
             body["properties"] = properties
 
         if return_format == "votable":
-            return self._request_text("POST", path, json_body=body, timeout=timeout)
+            return self._request_text(
+                "POST", path, json_body=body, timeout=timeout, compress=True
+            )
 
-        payload = self._request_json("POST", path, json_body=body, timeout=timeout)
+        payload = self._request_json(
+            "POST", path, json_body=body, timeout=timeout, compress=True
+        )
         if return_format == "url":
             url = payload.get("url") if isinstance(payload, dict) else None
             if not isinstance(url, str):
@@ -1118,6 +1306,7 @@ class Client:
         json_body: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
         not_found: Optional[str] = None,
+        compress: bool = False,
         token: Optional[str] = None,
     ) -> Any:
         response = self._send(
@@ -1126,6 +1315,7 @@ class Client:
             params=params,
             json_body=json_body,
             timeout=timeout,
+            compress=compress,
             accept="application/json",
             token=token,
         )
@@ -1146,6 +1336,7 @@ class Client:
         json_body: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
         not_found: Optional[str] = None,
+        compress: bool = False,
     ) -> str:
         response = self._send(
             method,
@@ -1153,6 +1344,7 @@ class Client:
             params=params,
             json_body=json_body,
             timeout=timeout,
+            compress=compress,
             accept="application/xml",
         )
         # Success is XML, but failures still arrive as JSON envelopes.
@@ -1171,6 +1363,7 @@ class Client:
         timeout: Optional[float],
         accept: str,
         token: Optional[str] = None,
+        compress: bool = False,
     ) -> requests.Response:
         seconds = self._timeout if timeout is None else _positive_timeout(timeout)
         headers = {
@@ -1179,14 +1372,48 @@ class Client:
         }
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
+
+        compressed = _gzip_json(json_body) if compress else None
+        if compressed is not None:
+            response = self._transmit(
+                method,
+                path,
+                params=params,
+                body={"data": compressed},
+                headers={**headers, **_GZIP_JSON_HEADERS},
+                seconds=seconds,
+            )
+            if not _gzip_refused(response):
+                return response
+            # An API from before compressed bodies cannot read one; send the
+            # same request again the way older SDK versions did.
+        return self._transmit(
+            method,
+            path,
+            params=params,
+            body={"json": json_body},
+            headers=headers,
+            seconds=seconds,
+        )
+
+    def _transmit(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Any,
+        body: Dict[str, Any],
+        headers: Dict[str, str],
+        seconds: float,
+    ) -> requests.Response:
         try:
             return self._session.request(
                 method,
                 f"{self.API_URL}{path}",
                 params=params,
-                json=json_body,
                 headers=headers,
                 timeout=seconds,
+                **body,
             )
         # `from None` throughout: the original exception text includes the
         # full URL, and with it any user ID sent as a query parameter.
@@ -1288,6 +1515,35 @@ class Client:
 
 
 # ── Argument validation ──────────────────────────────────────────────────────
+
+
+# Search bodies at least this large are sent gzip-compressed with
+# `Content-Encoding: gzip`, which the API accepts on /cone_search and
+# /latest_transients. A detailed filter makes a body of tens of KB; compressed
+# it is a few KB, which matters on slow or unreliable connections. Smaller
+# bodies gain nothing and are sent as plain JSON, exactly as before.
+_GZIP_MIN_BYTES = 4096
+_GZIP_JSON_HEADERS = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+
+
+def _gzip_json(body: Optional[Dict[str, Any]]) -> Optional[bytes]:
+    """`body` as gzip-compressed JSON, or None when it should go out plain."""
+    if body is None:
+        return None
+    try:
+        # Same encoding as `requests` uses for json=.
+        raw = json.dumps(body, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        # Leave the error to the plain path, which reports it as before.
+        return None
+    if len(raw) < _GZIP_MIN_BYTES:
+        return None
+    return gzip.compress(raw)
+
+
+def _gzip_refused(response: requests.Response) -> bool:
+    """Whether an API that predates compressed bodies failed to read one."""
+    return response.status_code == 400 and "could not understand" in response.text
 
 
 def _resolve_token(token: Optional[str]) -> Optional[str]:
@@ -1407,6 +1663,43 @@ def _observations(values: Any) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             raise AstrocolibriConfigError(
                 f"observations[{index}] must be a dictionary, got {type(item).__name__}."
+            )
+    return [dict(item) for item in items]
+
+
+MAX_REPORT_CANDIDATES = 20
+
+
+def _candidates(values: Any) -> List[Dict[str, Any]]:
+    """The candidates of a report, checked for their shape only: what each
+    field may hold is the API's to say, as for the observations."""
+    if isinstance(values, (str, bytes, dict)):
+        raise AstrocolibriConfigError(
+            "candidates must be a list of dictionaries, one per candidate."
+        )
+    try:
+        items = list(values)
+    except TypeError:
+        raise AstrocolibriConfigError(
+            f"candidates must be a list of dictionaries, got {type(values).__name__}."
+        ) from None
+    if len(items) > MAX_REPORT_CANDIDATES:
+        raise AstrocolibriConfigError(
+            f"A report carries at most {MAX_REPORT_CANDIDATES} candidates, "
+            f"got {len(items)}."
+        )
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise AstrocolibriConfigError(
+                f"candidates[{index}] must be a dictionary, got {type(item).__name__}."
+            )
+        placed = (item.get("ra") is not None and item.get("dec") is not None) or bool(
+            item.get("position")
+        )
+        if not (item.get("candidate") or item.get("name") or placed):
+            raise AstrocolibriConfigError(
+                f"candidates[{index}] needs a candidate (one the campaign lists), "
+                "a name, or a position (ra and dec, or position)."
             )
     return [dict(item) for item in items]
 

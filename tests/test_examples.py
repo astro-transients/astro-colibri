@@ -120,6 +120,7 @@ def test_every_example_is_covered():
         "parse_voevent",
         "filter_stream",
         "submit_observation_report",
+        "report_candidate",
     }
 
 
@@ -453,3 +454,68 @@ class TestSubmitObservationReport:
             == 1
         )
         assert "not a member" in capsys.readouterr().out
+
+
+class TestReportCandidate:
+    STORED = {
+        "trigger_id": "S250206dm",
+        "source_name": "S250206dm",
+        "report_id": "AC 2025abc_1",
+        "observations": 0,
+        "status": "created",
+        "candidates": [
+            {"id": "2026abc", "name": "AT 2026abc", "status": "promising", "new": True}
+        ],
+    }
+
+    @pytest.fixture
+    def token(self, monkeypatch):
+        monkeypatch.setenv("ASTROCOLIBRI_API_TOKEN", "colibri_TESTtoken")
+
+    def test_submits_the_candidate(self, api, token, capsys):
+        api.request.return_value = make_response(200, self.STORED)
+        assert (
+            load("report_candidate").main(
+                "MYOBS", "S250206dm", "AT 2026abc", "34.302", "53.360", "promising"
+            )
+            == 0
+        )
+        body = api.request.call_args[1]["json"]
+        assert body["observatory"] == "MYOBS"
+        assert body["source_name"] == "S250206dm"
+        assert body["candidates"] == [
+            {"ra": 34.302, "dec": 53.36, "status": "promising", "name": "AT 2026abc"}
+        ]
+        out = capsys.readouterr().out
+        assert "AT 2026abc: promising (a new candidate)" in out
+        assert "Stored report AC 2025abc_1" in out
+
+    def test_a_position_alone_is_enough(self, api, token):
+        api.request.return_value = make_response(200, self.STORED)
+        assert load("report_candidate").main("MYOBS", "S250206dm", "", "1", "2") == 0
+        assert api.request.call_args[1]["json"]["candidates"] == [
+            {"ra": 1.0, "dec": 2.0, "status": "candidate"}
+        ]
+
+    def test_coordinates_must_be_numbers(self, api, token, capsys):
+        assert (
+            load("report_candidate").main("MYOBS", "S250206dm", "X", "north", "2") == 1
+        )
+        assert "must be numbers" in capsys.readouterr().out
+        api.request.assert_not_called()
+
+    def test_missing_token_explains_the_setup(self, api, capsys):
+        assert load("report_candidate").main("MYOBS", "S250206dm", "X", "1", "2") == 1
+        assert "ASTROCOLIBRI_API_TOKEN" in capsys.readouterr().out
+        api.request.assert_not_called()
+
+    def test_the_api_refusing_is_reported(self, api, token, capsys):
+        api.request.return_value = make_response(
+            400,
+            {
+                "message": "candidates[0]: 'X' is the event itself",
+                "status_code": "400",
+            },
+        )
+        assert load("report_candidate").main("MYOBS", "S250206dm", "X", "1", "2") == 1
+        assert "the event itself" in capsys.readouterr().out
