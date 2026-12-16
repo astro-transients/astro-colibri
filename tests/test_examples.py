@@ -121,6 +121,7 @@ def test_every_example_is_covered():
         "filter_stream",
         "submit_observation_report",
         "report_candidate",
+        "followup_candidates",
     }
 
 
@@ -519,3 +520,190 @@ class TestReportCandidate:
         )
         assert load("report_candidate").main("MYOBS", "S250206dm", "X", "1", "2") == 1
         assert "the event itself" in capsys.readouterr().out
+
+
+class TestFollowupCandidates:
+    KNOWN = {
+        "id": "2025ulz",
+        "name": "SN 2025ulz",
+        "aliases": ["AT2025ulz", "ZTF25abjmnps"],
+        "kind": "optical",
+        "ra": 237.97583781,
+        "dec": 30.9024079686,
+        "position_source": "tns",
+        "status": "ruled_out",
+        "reason": "sn_other",
+        "contested": True,
+        "status_report_id": "41532",
+        "status_rule": "",
+        "status_excerpt": "We suggest that SN 2025ulz is a type II supernova.",
+        "classification": "SN II or IIb",
+        "classification_source": "report",
+        "classification_report_id": "41540",
+        "redshift": 0.0848,
+        "redshift_source": "host_spec",
+        "redshift_report_id": "41532",
+        "redshift_reported": {"values": ["0.0848"]},
+        "credible_region": "50",
+        "discovery_dt_s": 11469.0,
+        "distance_consistency": {
+            "candidate_distance_mpc": 399.4,
+            "event_distance_mpc": 236.9,
+            "event_distance_error_mpc": 61.9,
+            "sigma": 2.62,
+        },
+        "timeline": [
+            {
+                "report_id": "41414",
+                "date": "2025-08-18T17:01:30Z",
+                "observatory": "ZTF",
+                "url": "https://gcn.nasa.gov/circulars/41414",
+                "verdict": "supports",
+                "reason": "",
+                "excerpt": "Consistent with the distance of S250818k.",
+            }
+        ],
+        "points": [
+            {
+                "t_s": 9864.0,
+                "time_utc": "2025-08-18T04:04:30Z",
+                "filter": "r",
+                "mag": 21.29,
+                "mag_err": 0.13,
+                "flux": None,
+                "upper_limit": False,
+                "report_id": "41414",
+                "observatory": "ZTF",
+            },
+            {
+                "t_s": -841676.4,
+                "time_utc": "2025-08-08T07:32:09Z",
+                "filter": "i",
+                "mag": 21.0,
+                "mag_err": None,
+                "flux": None,
+                "upper_limit": True,
+                "report_id": "41439",
+                "observatory": "Pan-STARRS",
+            },
+            {
+                "t_s": None,
+                "time_utc": None,
+                "filter": "10 GHz",
+                "mag": None,
+                "flux": 30.0,
+                "flux_unit": "microJy/beam",
+                "upper_limit": True,
+                "report_id": "41464",
+                "observatory": "Very Large Array",
+            },
+        ],
+    }
+    TROVE_ONLY = {
+        "id": "trove:9",
+        "source": "trove",
+        "name": "AT 2025xyz",
+        "aliases": [],
+        "kind": "optical",
+        "ra": None,
+        "dec": None,
+        "status": "candidate",
+        "status_rule": "",
+        "credible_region": "unknown",
+        "timeline": [],
+        "points": [],
+        "trove": {"rank": 3, "of": 40, "score": 0.02, "url": "https://example.org"},
+    }
+
+    def answer(self, *candidates):
+        return make_response(
+            200,
+            {
+                "source_name": "S250818k",
+                "event_time_utc": "2025-08-18T01:20:06.029785Z",
+                "parent": {
+                    "source_name": "S250818k",
+                    "distance": 236.9,
+                    "distance_error": 61.9,
+                },
+                "extraction": {"reports": 50, "done": 50},
+                "candidates": list(candidates),
+            },
+        )
+
+    def test_lists_the_candidates(self, api, uid, capsys):
+        api.request.return_value = self.answer(self.KNOWN, self.TROVE_ONLY)
+        assert load("followup_candidates").main("S250818k") == 0
+        out = capsys.readouterr().out
+        assert "2 candidates" in out and "237 +/- 62 Mpc" in out
+        assert "ruled out, contested" in out
+        assert "RA 237.97584 deg, Dec +30.90241 deg (J2000)" in out
+        assert "inside the 50% credible region of the event" in out
+        # Named in no report: no status of the reports.
+        assert "candidate (TROVE)" in out
+        assert "3 of 40 transients" in out and "cite it" in out
+
+    def test_shows_one_candidate(self, api, uid, capsys):
+        api.request.return_value = self.answer(self.KNOWN)
+        assert load("followup_candidates").main("S250818k", "AT 2025ulz") == 0
+        params = api.request.call_args[1]["params"]
+        assert dict(params)["candidate"] == "AT 2025ulz"
+        out = capsys.readouterr().out
+        assert "15h51m54.20s" in out and "+30d54m08.7s" in out
+        assert "z = 0.0848  [spectrum of the host galaxy, GCN 41532]" in out
+        assert "T0 +3.19 h" in out
+        assert "supports a link to the event" in out
+        assert "21.29 +/- 0.13 mag" in out
+        # Fainter than a magnitude, below a flux.
+        assert ">21 mag" in out and "<30 \u00b5Jy/beam" in out
+        assert "cite it" not in out
+
+    def test_shows_a_candidate_with_little_known(self, api, uid, capsys):
+        api.request.return_value = self.answer(self.TROVE_ONLY)
+        assert load("followup_candidates").main("S250818k", "AT 2025xyz") == 0
+        out = capsys.readouterr().out
+        assert "named in no report" in out and "not known" in out
+        assert "Lightcurve (0 points" in out
+
+    @pytest.mark.parametrize(
+        ("value", "hours", "expected"),
+        [
+            (0.0, True, "00h00m00.00s"),
+            (359.9999999, True, "00h00m00.00s"),
+            (-0.5, False, "-00d30m00.0s"),
+            (29.99999999, False, "+30d00m00.0s"),
+        ],
+    )
+    def test_sexagesimal_rounds_up_through_the_minutes(self, value, hours, expected):
+        assert load("followup_candidates").sexagesimal(value, hours) == expected
+
+    @pytest.mark.parametrize(
+        ("region", "expected"),
+        [
+            ("90", "inside the 90% credible region"),
+            ("outside", "0.1 deg from their edge"),
+            ("error_circle", "inside the error circle"),
+            ("overlaps_90", "overlaps the 90% credible region"),
+            ("overlaps_error_circle", "overlaps the error circle"),
+            (None, "unknown"),
+        ],
+    )
+    def test_names_the_region(self, region, expected):
+        candidate = {"credible_region": region, "region_separation_deg": 0.1}
+        assert expected in load("followup_candidates").region_text(candidate)
+
+    def test_unknown_event(self, api, uid, capsys):
+        api.request.return_value = make_response(
+            404,
+            {
+                "message": "No follow-up reports found for this event.",
+                "status_code": "404",
+            },
+        )
+        assert load("followup_candidates").main("NOPE") == 1
+        assert "Nothing found" in capsys.readouterr().out
+
+    def test_missing_uid_explains_the_setup(self, api, capsys):
+        assert load("followup_candidates").main("S250818k") == 1
+        assert "ASTROCOLIBRI_UID" in capsys.readouterr().out
+        api.request.assert_not_called()

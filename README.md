@@ -348,6 +348,7 @@ Each script is a complete, runnable program:
 | [`examples/latest_transients.py`](examples/latest_transients.py) | Searching a time window, with user ID and quota errors handled | User ID |
 | [`examples/cone_search.py`](examples/cone_search.py) | Searching around a position written in sexagesimal notation | User ID |
 | [`examples/contour_search.py`](examples/contour_search.py) | Searching inside a gravitational-wave localization contour | User ID |
+| [`examples/followup_candidates.py`](examples/followup_candidates.py) | Listing the candidate counterparts of an event, or one of them with its reports and lightcurve | User ID |
 | [`examples/parse_voevent.py`](examples/parse_voevent.py) | Parsing an event's VOEvent, or any VOEvent XML file such as a GCN notice | Nothing |
 | [`examples/submit_observation_report.py`](examples/submit_observation_report.py) | Submitting photometry from a CSV file as an observation report | API token, observatory membership |
 
@@ -460,6 +461,9 @@ for found in registry["candidates"]:
 one = client.get_followup_candidates(name="S250206dm", candidate="AT 2025bbo")
 campaigns = client.get_followup_candidates(candidate="AT 2025bbo")["campaigns"]
 ```
+
+A complete script that prints the candidates and their details is
+[`examples/followup_candidates.py`](examples/followup_candidates.py).
 
 ### Searches
 
